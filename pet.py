@@ -28,14 +28,20 @@ DT = TICK_MS / 1000.0
 
 # reference: the idle sit pose (r0c0) is 152px tall in the sheet
 REF_HEIGHT = 152.0
-SIZES = {'S': 72.0, 'M': 100.0, 'L': 140.0}   # target sit-height in px
+SIZES = {'S': 76.0, 'M': 100.0, 'L': 140.0}   # exact sit-height in px
 
-# clip -> (frames, fps).  walk/run natively face LEFT in the artwork.
+# run cycle comes from the reference GIF; scale it so her running stance
+# keeps the sheet's proportion (sheet run pose is ~122px vs 152px sit)
+RUN_HEIGHT_RATIO = 0.80
+
+# clip -> (frames, fps).  walk natively faces LEFT in the artwork;
+# the GIF run cycle natively faces RIGHT.
 CLIPS = {
     'idle':  (['r0c0', 'r0c1', 'r0c2', 'r0c5'], 3),
     'sleep': (['r0c3', 'r0c4'], 2),
     'walk':  (['r4c0', 'r4c1', 'r4c2', 'r4c3', 'r4c4', 'r4c5'], 10),
-    'run':   (['r5c0', 'r5c1', 'r5c2', 'r5c3', 'r5c4', 'r5c5'], 14),
+    'run':   ([f'rungif_{i}' for i in range(8)], 8.33),
+    'sniff': (['r2c0', 'r2c1'], 3),
     'roll':  (['r2c2', 'r2c3', 'r2c4', 'r2c5'], 7),
     'turn':  (['r1c0', 'r1c1'], 4),
     'alert': (['r3c4', 'r3c5'], 4),
@@ -44,21 +50,17 @@ CLIPS = {
 }
 FACING = {
     'idle': 'front', 'sleep': 'front', 'roll': 'front',
-    'turn': 'front', 'happy': 'front',
-    'walk': 'left', 'run': 'left', 'held': 'right', 'alert': 'right',
+    'turn': 'front', 'happy': 'front', 'sniff': 'front',
+    'walk': 'left', 'held': 'right', 'alert': 'right', 'run': 'right',
 }
-# per-clip bulk correction so the dog keeps a consistent size across poses
-# (the source sheet draws some rows noticeably smaller than others)
-CLIP_SCALE = {
-    'idle': 1.00, 'sleep': 1.00, 'turn': 1.08, 'happy': 1.08,
-    'roll': 1.10, 'held': 1.13, 'alert': 1.23, 'walk': 1.21, 'run': 1.25,
-}
-GROUND_PAD = 2
+# Cinnamon's panel window renders above even keep-above windows and extends a
+# few px above its visual edge; stand clearly above it so feet never clip
+DOCK_MARGIN = 12
 
 
 class Pet:
     def __init__(self):
-        self.size_key = 'M'
+        self.size_key = 'S'
         self.target = SIZES[self.size_key]
         self.state = 'IDLE'
         self.state_timer = random.uniform(1.2, 3.0)
@@ -73,6 +75,7 @@ class Pet:
         self.manifest = json.load(open(os.path.join(FRAMES_DIR, 'manifest.json')))
         self.cell_w = self.manifest['cell_w']
         self.bboxes = self.manifest['frames']
+        self.run_manifest = json.load(open(os.path.join(FRAMES_DIR, 'run_manifest.json')))
         # which clip each frame belongs to (for its scale factor)
         self.frame_clip = {}
         for clip, (names, _fps) in CLIPS.items():
@@ -126,7 +129,7 @@ class Pet:
         size_menu = Gtk.Menu()
         prev = None
         for key in ('S', 'M', 'L'):
-            item = Gtk.RadioMenuItem(label=f'{key}  (~{int(SIZES[key])}px)', group=prev)
+            item = Gtk.RadioMenuItem(label=f'{key}  ({int(SIZES[key])}px sit)', group=prev)
             prev = item
             if key == self.size_key:
                 item.set_active(True)
@@ -144,37 +147,56 @@ class Pet:
 
     # ---------- frames ----------
     def build_frames(self):
-        """Pre-scale every frame; place it exactly as it sits in the sheet."""
+        """Pre-scale every frame; place it exactly as it sits in its source.
+
+        One exact uniform scale per size for all sheet frames (sit pose =
+        exactly SIZES[key] px tall). The GIF run cycle is scaled to keep the
+        sheet's run/sit stance proportion.
+        """
+        self.frames = {}
+        self.max_half = 0.0
+        self.max_top = 0.0
+
         s = self.target / REF_HEIGHT
         row_ground = {}
-        for (r_c, _bb) in self.bboxes.items():
-            r = int(r_c[1])
-            row_ground[r] = max(row_ground.get(r, 0), self.bboxes[r_c][3])
-
-        self.frames = {}
-        max_half = 0.0
-        max_top = 0.0
         for name, bb in self.bboxes.items():
-            if name not in self.frame_clip:
+            r = int(name[1])
+            row_ground[r] = max(row_ground.get(r, 0), bb[3])
+        for name, bb in self.bboxes.items():
+            clip = self.frame_clip.get(name)
+            if clip is None:
                 continue
-            clip = self.frame_clip[name]
-            f = s * CLIP_SCALE[clip]
             minx, miny, maxx, maxy = bb
-            w = max(1, int(round((maxx - minx) * f)))
-            h = max(1, int(round((maxy - miny) * f)))
-            cx = (minx + maxx) / 2.0
-            x_off = (cx - self.cell_w / 2.0) * f          # offset of content centre
-            y_off = (row_ground[int(name[1])] - maxy) * f  # lift above sheet ground
-            pb = GdkPixbuf.Pixbuf.new_from_file(os.path.join(FRAMES_DIR, f'frame_{name}.png'))
-            normal = pb.scale_simple(w, h, GdkPixbuf.InterpType.NEAREST)
-            flip = pb.flip(horizontal=True).scale_simple(w, h, GdkPixbuf.InterpType.NEAREST)
-            self.frames[name] = (normal, flip, w, h, x_off, y_off)
-            max_half = max(max_half, abs(x_off) + w / 2.0)
-            max_top = max(max_top, h + y_off)
+            self._add_frame(name, s, minx, miny, maxx, maxy,
+                            center_x=self.cell_w / 2.0,
+                            ground=row_ground[int(name[1])])
 
-        self.win_w = int(math.ceil(max_half * 2)) + 2
-        self.win_h = int(math.ceil(max_top)) + 1
+        gm = self.run_manifest
+        gframes = gm['frames']
+        run_ref_h = max(bb[3] - bb[1] for bb in gframes.values())
+        f_run = self.target * RUN_HEIGHT_RATIO / run_ref_h
+        gif_ground = max(bb[3] for bb in gframes.values())
+        for name, bb in gframes.items():
+            minx, miny, maxx, maxy = bb
+            self._add_frame(name, f_run, minx, miny, maxx, maxy,
+                            center_x=gm['ref_w'] / 2.0, ground=gif_ground)
+
+        self.win_w = int(math.ceil(self.max_half * 2)) + 2
+        self.win_h = int(math.ceil(self.max_top)) + 1
         self.area.set_size_request(self.win_w, self.win_h)
+
+    def _add_frame(self, name, f, minx, miny, maxx, maxy, center_x, ground):
+        w = max(1, int(round((maxx - minx) * f)))
+        h = max(1, int(round((maxy - miny) * f)))
+        cx = (minx + maxx) / 2.0
+        x_off = (cx - center_x) * f              # offset of content centre
+        y_off = (ground - maxy) * f              # lift above source ground
+        pb = GdkPixbuf.Pixbuf.new_from_file(os.path.join(FRAMES_DIR, f'frame_{name}.png'))
+        normal = pb.scale_simple(w, h, GdkPixbuf.InterpType.NEAREST)
+        flip = pb.flip(horizontal=True).scale_simple(w, h, GdkPixbuf.InterpType.NEAREST)
+        self.frames[name] = (normal, flip, w, h, x_off, y_off)
+        self.max_half = max(self.max_half, abs(x_off) + w / 2.0)
+        self.max_top = max(self.max_top, h + y_off)
 
     def set_scale(self, key):
         self.size_key = key
@@ -203,12 +225,12 @@ class Pet:
             pass  # keep full monitor as fallback
 
     def ground(self):
-        return self.work[1] + self.work[3] - GROUND_PAD
+        return self.work[1] + self.work[3] - DOCK_MARGIN
 
     def clamp(self, x, y):
         wx, wy, ww, wh = self.work
         x = max(wx + self.win_w / 2 - 10, min(x, wx + ww - self.win_w / 2 + 10))
-        y = min(y, wy + wh - GROUND_PAD)
+        y = max(wy + self.win_h, min(y, wy + wh - DOCK_MARGIN))
         return x, y
 
     def place_window(self):
@@ -321,31 +343,51 @@ class Pet:
         Gtk.main_quit()
 
     # ---------- brain ----------
+    # weighted action pool; the same action is never picked twice in a row
+    ACTIONS = (
+        ('WANDER', 22), ('SPRINT', 20), ('NAP', 14), ('SNIFF', 14),
+        ('ROLL', 10), ('TURN', 10), ('ALERT', 10),
+    )
+
     def pick_idle_action(self):
-        roll = random.random()
-        if roll < 0.26:
+        choices = [(st, w) for st, w in self.ACTIONS
+                   if st != getattr(self, 'last_action', None)]
+        total = sum(w for _s, w in choices)
+        pick = random.uniform(0, total)
+        for st, w in choices:
+            pick -= w
+            if pick <= 0:
+                break
+        self.last_action = st
+        if st == 'WANDER':
             self.state = 'WANDER'
-            self.state_timer = random.uniform(1.2, 3.5)
+            self.state_timer = random.uniform(1.0, 4.0)
             self.wander_dir = random.choice((-1, 1))
-        elif roll < 0.46:
+            self.wander_speed = random.uniform(0.7, 1.1) * self.target
+        elif st == 'SPRINT':
             self.state = 'SPRINT'
-            self.state_timer = random.uniform(0.8, 2.4)
+            self.state_timer = random.uniform(0.7, 2.6)
             self.wander_dir = random.choice((-1, 1))
-        elif roll < 0.62:
+            self.sprint_speed = random.uniform(3.8, 5.6) * self.target
+        elif st == 'NAP':
             self.state = 'NAP'
-            self.state_timer = random.uniform(3.0, 8.0)
+            self.state_timer = random.uniform(2.0, 9.0)
             self.set_clip('sleep')
-        elif roll < 0.74:
+        elif st == 'SNIFF':
+            self.state = 'SNIFF'
+            self.state_timer = random.uniform(1.5, 3.0)
+            self.set_clip('sniff')
+        elif st == 'ROLL':
             self.state = 'ROLL'
-            self.state_timer = 0.9
+            self.state_timer = random.uniform(0.8, 1.1)
             self.set_clip('roll')
-        elif roll < 0.86:
+        elif st == 'TURN':
             self.state = 'TURN'
-            self.state_timer = 1.2
+            self.state_timer = random.uniform(1.0, 1.6)
             self.set_clip('turn')
         else:
             self.state = 'ALERT'
-            self.state_timer = 1.5
+            self.state_timer = random.uniform(1.2, 2.2)
             px, _py = self.pointer()
             self.face_towards(px - self.pos[0])
             self.set_clip('alert')
@@ -399,25 +441,32 @@ class Pet:
         elif s == 'WANDER':
             self.set_clip('walk')
             self.face_move()
-            bumped = self.slide(self.wander_dir * 0.9 * self.target * DT)
+            bumped = self.slide(self.wander_dir * self.wander_speed * DT)
             self.state_timer -= DT
             if self.state_timer <= 0 or bumped:
-                self.state = 'IDLE'
-                self.state_timer = random.uniform(1.2, 3.0)
+                if random.random() < 0.25 and not bumped:
+                    # pause and sniff this spot before moving on
+                    self.state = 'SNIFF'
+                    self.state_timer = random.uniform(1.0, 2.2)
+                    self.set_clip('sniff')
+                else:
+                    self.state = 'IDLE'
+                    self.state_timer = random.uniform(1.0, 3.0)
 
         elif s == 'SPRINT':
             self.set_clip('run')
             self.face_move()
-            bumped = self.slide(self.wander_dir * 4.8 * self.target * DT)
+            bumped = self.slide(self.wander_dir * self.sprint_speed * DT)
             self.state_timer -= DT
             if self.state_timer <= 0 or bumped:
                 if random.random() < 0.35 and not bumped:
                     # whip around and dash back
                     self.wander_dir *= -1
+                    self.sprint_speed *= random.uniform(0.8, 1.2)
                     self.state_timer = random.uniform(0.6, 1.8)
                 else:
                     self.state = 'IDLE'
-                    self.state_timer = random.uniform(1.2, 3.0)
+                    self.state_timer = random.uniform(1.0, 3.0)
 
         elif s == 'NAP':
             self.set_clip('sleep')
@@ -426,7 +475,7 @@ class Pet:
                 self.state = 'IDLE'
                 self.state_timer = random.uniform(1.2, 3.0)
 
-        elif s in ('ROLL', 'TURN', 'ALERT', 'HAPPY'):
+        elif s in ('ROLL', 'TURN', 'ALERT', 'HAPPY', 'SNIFF'):
             self.state_timer -= DT
             if self.state_timer <= 0:
                 if s == 'HAPPY':
